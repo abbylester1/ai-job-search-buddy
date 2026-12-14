@@ -84,7 +84,13 @@ def parse_webhook(payload: bytes, headers: dict) -> dict | None:
     def get(key):
         return getattr(data, key, None) if not isinstance(data, dict) else data.get(key)
 
-    subscription_id = get("subscription_id") or get("id")
+    # data.id is only safe as a subscription id on a subscription.* event -
+    # on payment.succeeded, data.id is the *payment's* id, not the
+    # subscription's. Falling back to it there bound credits/cancellation
+    # to the wrong identifier. Require the explicit subscription_id field
+    # for any non-subscription event instead of guessing.
+    is_subscription_event = bool(event_type) and event_type.startswith("subscription.")
+    subscription_id = get("subscription_id") or (get("id") if is_subscription_event else None)
     customer = get("customer") or {}
     email = (customer.get("email") if isinstance(customer, dict) else getattr(customer, "email", None)) or ""
     event_id = headers.get("webhook-id") or headers.get("Webhook-Id") or ""

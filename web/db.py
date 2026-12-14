@@ -223,19 +223,24 @@ def apply_pro_renewal(conn, email: str, subscription_id: str, credits: int) -> i
     """Reset a user to Pro with a fresh monthly credit allowance, gated to
     once per day (see billing.py / app.py webhook handler for why: two
     Dodo events can land for the same billing cycle). Returns rowcount -
-    0 means it already ran today for this email, 1 means it just applied.
+    0 means it already ran today for this email, or the stored
+    subscription id belongs to a different subscription than this event
+    (never overwritten here - a stale/wrong id would silently break the
+    cancel webhook's later lookup by subscription id). 1 means it applied.
     """
     if IS_PG:
         cur = conn.execute(
             "UPDATE users SET tier='pro', dodo_subscription_id=?, credits=?, pro_credits_renewed_at=CURRENT_DATE "
-            "WHERE email=? AND (pro_credits_renewed_at IS NULL OR pro_credits_renewed_at < CURRENT_DATE)",
-            (subscription_id, credits, email),
+            "WHERE email=? AND (dodo_subscription_id IS NULL OR dodo_subscription_id=?) "
+            "AND (pro_credits_renewed_at IS NULL OR pro_credits_renewed_at < CURRENT_DATE)",
+            (subscription_id, credits, email, subscription_id),
         )
     else:
         cur = conn.execute(
             "UPDATE users SET tier='pro', dodo_subscription_id=?, credits=?, pro_credits_renewed_at=date('now') "
-            "WHERE email=? AND (pro_credits_renewed_at IS NULL OR pro_credits_renewed_at < date('now'))",
-            (subscription_id, credits, email),
+            "WHERE email=? AND (dodo_subscription_id IS NULL OR dodo_subscription_id=?) "
+            "AND (pro_credits_renewed_at IS NULL OR pro_credits_renewed_at < date('now'))",
+            (subscription_id, credits, email, subscription_id),
         )
     return cur.rowcount
 

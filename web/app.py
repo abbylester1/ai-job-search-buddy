@@ -396,10 +396,23 @@ def webhook():
             # email - email can change, and binding by email alone would
             # let a cancel webhook for any subscription affect whichever
             # account currently holds that address.
-            conn.execute(
+            cur = conn.execute(
                 "UPDATE users SET tier='free', dodo_subscription_id=NULL WHERE dodo_subscription_id=?",
                 (event["subscription_id"],),
             )
+            if cur.rowcount == 0:
+                # Nothing stored that subscription id - don't drop the
+                # cancellation silently (that would leave someone on Pro
+                # forever). Fall back to the Pro account with this email;
+                # log either way so a real mismatch is visible in practice.
+                print(f"[billing] cancel: no user had dodo_subscription_id={event['subscription_id']!r}, "
+                      f"falling back to email={event['email']!r}")
+                cur = conn.execute(
+                    "UPDATE users SET tier='free', dodo_subscription_id=NULL WHERE email=? AND tier='pro'",
+                    (event["email"],),
+                )
+                if cur.rowcount == 0:
+                    print(f"[billing] cancel: fallback by email also matched no Pro user ({event['email']!r})")
             conn.commit()
             return jsonify({"received": True})
 
