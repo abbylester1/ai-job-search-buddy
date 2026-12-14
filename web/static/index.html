@@ -257,17 +257,17 @@ async function refreshMe() {
 function renderWho(me) {
   const who = $("#who");
   if (CFG.mode === "local") { who.innerHTML = ""; return; }
+  const isPro = me.tier === "pro";
   who.innerHTML = `
-    <span id="credits">${me.credits} credits</span>
-    ${CFG.billing_enabled ? Object.entries(CFG.packs).map(([id,p]) =>
-        `<button class="primary sm" data-pack="${id}">Buy ${p.label}</button>`).join("") : ""}
+    <span id="credits">${me.credits} credits <span class="muted">(${isPro ? "Pro" : "Free"})</span></span>
+    ${CFG.billing_enabled && !isPro ? `<button class="primary sm" id="upgradeBtn">Upgrade to Pro — ${CFG.pro_price_label}</button>` : ""}
     <button class="sm" id="logoutBtn">Log out</button>`;
-  who.querySelectorAll("[data-pack]").forEach(b => b.addEventListener("click", () => buy(b.dataset.pack)));
+  const up = $("#upgradeBtn"); if (up) up.addEventListener("click", upgrade);
   const lo = $("#logoutBtn"); if (lo) lo.addEventListener("click", async () => { await api("/api/logout", {method:"POST"}); location.reload(); });
 }
 
-async function buy(pack) {
-  try { const { url } = await api("/api/billing/checkout", { method: "POST", body: { pack } }); location.href = url; }
+async function upgrade() {
+  try { const { url } = await api("/api/billing/checkout", { method: "POST" }); location.href = url; }
   catch (e) { alert(e.message); }
 }
 

@@ -1,6 +1,7 @@
 """AI Job Search Buddy - web app.
 
-Hosted mode (default): accounts, credit metering, Stripe credit packs.
+Hosted mode (default): accounts, two tiers - Free (monthly credit refill)
+and Pro (Dodo Payments subscription, bigger monthly allowance).
 Local mode (APP_MODE=local): single user, no login, no credit limits.
 
 Run:  pip install -r web/requirements.txt && python web/app.py
@@ -9,7 +10,6 @@ from __future__ import annotations
 
 import os
 import secrets
-import sqlite3
 from functools import wraps
 from pathlib import Path
 
@@ -21,10 +21,10 @@ from werkzeug.security import check_password_hash, generate_password_hash
 
 import ai
 import billing
+import db as dbmod
 
 BASE = Path(__file__).parent
 MODE = os.environ.get("APP_MODE", "hosted").lower()
-DB_PATH = os.environ.get("DATABASE_PATH", str(BASE / "buddy.db"))
 FREE_CREDITS = int(os.environ.get("FREE_CREDITS", "10"))
 # Cap how many free-signup bonuses one IP can collect per day - signing up
 # repeatedly for free AI credits is the main abuse case for an unverified
@@ -59,28 +59,10 @@ if _proxy_hops > 0:
 # shared across them).
 limiter = Limiter(get_remote_address, app=app, storage_uri="memory://", default_limits=[])
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS users (
-  id INTEGER PRIMARY KEY, email TEXT UNIQUE NOT NULL, pw_hash TEXT NOT NULL,
-  credits INTEGER NOT NULL DEFAULT 0, profile TEXT NOT NULL DEFAULT '',
-  signup_ip TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
-CREATE TABLE IF NOT EXISTS applications (
-  id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id),
-  company TEXT NOT NULL, role TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'drafted',
-  fit_score INTEGER, posting TEXT DEFAULT '', evaluation TEXT DEFAULT '',
-  cover_letter TEXT DEFAULT '', cv_bullets TEXT DEFAULT '', notes TEXT DEFAULT '',
-  created_at TEXT DEFAULT CURRENT_TIMESTAMP);
-CREATE TABLE IF NOT EXISTS ledger (
-  id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, delta INTEGER NOT NULL,
-  reason TEXT NOT NULL, ref TEXT UNIQUE, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
-"""
 
-
-def db() -> sqlite3.Connection:
+def db():
     if "db" not in g:
-        g.db = sqlite3.connect(DB_PATH, isolation_level=None)  # manual transactions (BEGIN IMMEDIATE)
-        g.db.row_factory = sqlite3.Row
-        g.db.execute("PRAGMA foreign_keys=ON")
+        g.db = dbmod.connect()
     return g.db
 
 
@@ -92,19 +74,7 @@ def close_db(_exc):
 
 
 def init_db():
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.executescript(SCHEMA)
-        # Idempotent migration: a users table created by an earlier version
-        # of this app (before signup_ip existed) has CREATE TABLE IF NOT
-        # EXISTS skip it silently, leaving the column missing and every
-        # signup erroring. Add it if absent.
-        cols = {r[1] for r in conn.execute("PRAGMA table_info(users)")}
-        if "signup_ip" not in cols:
-            conn.execute("ALTER TABLE users ADD COLUMN signup_ip TEXT")
-        if MODE == "local":
-            conn.execute(
-                "INSERT OR IGNORE INTO users (id, email, pw_hash, credits) VALUES (1, 'local@localhost', '!', 0)"
-            )
+    dbmod.init_db(local_mode=(MODE == "local"))
 
 
 def err(msg, code=400):
@@ -115,7 +85,13 @@ def current_user():
     uid = 1 if MODE == "local" else session.get("uid")
     if not uid:
         return None
-    return db().execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
+    conn = db()
+    if MODE != "local":
+        # Free tier gets a monthly credit refill instead of one-time-only
+        # signup credits. No-op for Pro users or users already refilled
+        # this calendar month (see db.refill_free_credits).
+        dbmod.refill_free_credits(conn, uid, FREE_CREDITS)
+    return conn.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
 
 
 def login_required(fn):
@@ -188,7 +164,8 @@ def dashboard():
 def config():
     return jsonify({
         "mode": MODE, "costs": COSTS, "statuses": STATUSES, "free_credits": FREE_CREDITS,
-        "billing_enabled": billing.enabled(), "packs": billing.PACKS,
+        "billing_enabled": billing.enabled(),
+        "pro_price_label": billing.PRO_PRICE_LABEL, "pro_monthly_credits": billing.PRO_MONTHLY_CREDITS,
     })
 
 
@@ -214,9 +191,7 @@ def signup():
         # as one atomic step - two concurrent signups from the same IP can't
         # both read "under the cap" and both get a free grant (TOCTOU).
         conn.execute("BEGIN IMMEDIATE")
-        n = conn.execute(
-            "SELECT COUNT(*) AS n FROM users WHERE signup_ip=? AND date(created_at)=date('now')", (ip,)
-        ).fetchone()["n"]
+        n = dbmod.signups_today_for_ip(conn, ip)
         grant = FREE_CREDITS if n < MAX_FREE_SIGNUPS_PER_IP_PER_DAY else 0
         cur = conn.execute(
             "INSERT INTO users (email, pw_hash, credits, signup_ip) VALUES (?,?,?,?)",
@@ -226,7 +201,7 @@ def signup():
             conn.execute("INSERT INTO ledger (user_id, delta, reason) VALUES (?,?,?)",
                          (cur.lastrowid, grant, "signup_bonus"))
         conn.commit()
-    except sqlite3.IntegrityError:
+    except dbmod.IntegrityError:
         conn.rollback()
         return err("Account already exists")
     session.clear()
@@ -260,7 +235,7 @@ def logout():
 def me():
     u = g.user
     return jsonify({"email": u["email"], "credits": None if MODE == "local" else u["credits"],
-                    "profile": u["profile"]})
+                    "profile": u["profile"], "tier": u["tier"] if MODE != "local" else None})
 
 
 @app.put("/api/profile")
@@ -373,17 +348,16 @@ def apply(app_id):
     return jsonify(result)
 
 
-# ---------- billing ----------
+# ---------- billing (Dodo Payments subscription) ----------
 @app.post("/api/billing/checkout")
 @login_required
 def checkout():
     if MODE == "local" or not billing.enabled():
         return err("Billing is not enabled")
-    pack = request.get_json().get("pack")
     try:
-        url = billing.checkout_url(pack, g.user["id"])
-    except KeyError:
-        return err("Unknown pack")
+        url = billing.checkout_url(g.user["id"], g.user["email"])
+    except Exception as e:
+        return err(f"Could not start checkout: {e}", 502)
     return jsonify({"url": url})
 
 
@@ -392,19 +366,43 @@ def webhook():
     if not billing.enabled():
         return err("Billing is not enabled", 404)
     try:
-        grant = billing.parse_webhook(request.get_data(), request.headers.get("Stripe-Signature", ""))
+        event = billing.parse_webhook(request.get_data(), dict(request.headers))
     except billing.WebhookError as e:
         return err(str(e), 400)
-    if grant:
-        conn = db()
-        conn.execute("BEGIN IMMEDIATE")
-        try:
-            conn.execute("INSERT INTO ledger (user_id, delta, reason, ref) VALUES (?,?,?,?)",
-                         (grant["user_id"], grant["credits"], "purchase", grant["ref"]))
-            conn.execute("UPDATE users SET credits = credits + ? WHERE id=?", (grant["credits"], grant["user_id"]))
+    if not event:
+        return jsonify({"received": True})  # event type we don't act on
+
+    conn = db()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if event["kind"] == "cancel":
+            conn.execute(
+                "UPDATE users SET tier='free', dodo_subscription_id=NULL WHERE email=?",
+                (event["email"],),
+            )
             conn.commit()
-        except sqlite3.IntegrityError:
-            conn.rollback()  # already processed this checkout session
+            return jsonify({"received": True})
+
+        # "activate" (first charge) and "renew" (each cycle's payment.succeeded /
+        # subscription.renewed) both reset credits to the monthly allowance -
+        # gated to once per day so the two events Dodo sends for the same
+        # cycle (e.g. subscription.active + payment.succeeded on day one)
+        # can't both apply a top-up.
+        applied = dbmod.apply_pro_renewal(
+            conn, event["email"], event["subscription_id"], billing.PRO_MONTHLY_CREDITS
+        )
+        if applied:
+            user = conn.execute("SELECT id FROM users WHERE email=?", (event["email"],)).fetchone()
+            try:
+                conn.execute(
+                    "INSERT INTO ledger (user_id, delta, reason, ref) VALUES (?,?,?,?)",
+                    (user["id"], billing.PRO_MONTHLY_CREDITS, f"dodo:{event['kind']}", event["event_id"]),
+                )
+            except dbmod.IntegrityError:
+                pass  # this exact webhook delivery was already logged (retry) - credits already applied above
+        conn.commit()
+    except dbmod.IntegrityError:
+        conn.rollback()
     return jsonify({"received": True})
 
 

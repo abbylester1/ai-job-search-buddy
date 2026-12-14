@@ -1,13 +1,26 @@
-"""Stripe Checkout for credit packs. Disabled unless STRIPE_SECRET_KEY and STRIPE_WEBHOOK_SECRET are set."""
+"""Dodo Payments subscription billing - one paid tier (Pro), monthly credit
+allowance. Disabled unless DODO_PAYMENTS_API_KEY, DODO_PAYMENTS_WEBHOOK_KEY
+and DODO_PRO_PRODUCT_ID are all set.
+
+Dodo is a Merchant of Record: it handles tax/compliance, so there's no
+reason to also run Stripe alongside it - this replaces billing.py's
+earlier Stripe integration entirely.
+"""
 from __future__ import annotations
 
 import os
 
-PACKS = {
-    "starter": {"credits": 30, "price_cents": 500, "label": "30 credits"},
-    "pro": {"credits": 100, "price_cents": 1500, "label": "100 credits"},
-}
-CURRENCY = os.environ.get("STRIPE_CURRENCY", "usd")
+PRO_PRODUCT_ID = os.environ.get("DODO_PRO_PRODUCT_ID", "")
+PRO_PRICE_LABEL = os.environ.get("DODO_PRO_PRICE_LABEL", "$15/mo")
+PRO_MONTHLY_CREDITS = int(os.environ.get("PRO_MONTHLY_CREDITS", "300"))
+ENVIRONMENT = os.environ.get("DODO_ENVIRONMENT", "test_mode")  # or "live_mode"
+
+# subscription.active fires on first charge; renewed/payment.succeeded fire
+# together each cycle. past_due/on_hold mean "still subscribed, payment
+# trouble" - we don't revoke access for those, only on cancel/expire.
+RENEWAL_EVENTS = {"subscription.renewed", "payment.succeeded"}
+CANCEL_EVENTS = {"subscription.cancelled", "subscription.expired", "subscription.failed"}
+ACTIVATE_EVENTS = {"subscription.active"}
 
 
 class WebhookError(Exception):
@@ -16,59 +29,75 @@ class WebhookError(Exception):
 
 def enabled() -> bool:
     return bool(
-        os.environ.get("STRIPE_SECRET_KEY")
-        and os.environ.get("STRIPE_WEBHOOK_SECRET")
+        os.environ.get("DODO_PAYMENTS_API_KEY")
+        and os.environ.get("DODO_PAYMENTS_WEBHOOK_KEY")
+        and PRO_PRODUCT_ID
         and os.environ.get("PUBLIC_URL")
     )
 
 
-def _stripe():
-    import stripe
+def _client():
+    from dodopayments import DodoPayments
 
-    stripe.api_key = os.environ["STRIPE_SECRET_KEY"]
-    return stripe
-
-
-def checkout_url(pack_id: str, user_id: int) -> str:
-    pack = PACKS[pack_id]
-    # Never derive the redirect base from the request (Host header injection /
-    # open redirect). PUBLIC_URL must be set explicitly in hosted mode.
-    base = os.environ["PUBLIC_URL"].rstrip("/")
-    s = _stripe().checkout.Session.create(
-        mode="payment",
-        line_items=[{
-            "price_data": {
-                "currency": CURRENCY,
-                "product_data": {"name": f"AI Job Search Buddy - {pack['label']}"},
-                "unit_amount": pack["price_cents"],
-            },
-            "quantity": 1,
-        }],
-        client_reference_id=str(user_id),
-        metadata={"user_id": str(user_id), "pack": pack_id},
-        success_url=f"{base}/?paid=1",
-        cancel_url=f"{base}/?paid=0",
+    return DodoPayments(
+        bearer_token=os.environ["DODO_PAYMENTS_API_KEY"],
+        webhook_key=os.environ["DODO_PAYMENTS_WEBHOOK_KEY"],
+        environment=ENVIRONMENT,
     )
-    return s.url
 
 
-def parse_webhook(payload: bytes, signature: str) -> dict | None:
-    """Verify the Stripe signature; return a credit grant for completed, paid checkouts."""
-    stripe = _stripe()
+def checkout_url(user_id: int, email: str) -> str:
+    """Create a hosted checkout session for the Pro subscription.
+
+    Metadata propagation to webhook payloads isn't guaranteed by Dodo's
+    docs, so the webhook handler looks the user up by email (unique in our
+    schema) rather than relying on metadata - metadata is still attached
+    as a belt-and-suspenders extra.
+    """
+    base = os.environ["PUBLIC_URL"].rstrip("/")
+    session = _client().checkout_sessions.create(
+        product_cart=[{"product_id": PRO_PRODUCT_ID, "quantity": 1}],
+        customer={"email": email},
+        return_url=f"{base}/app?sub=1",
+        cancel_url=f"{base}/app?sub=0",
+        metadata={"user_id": str(user_id)},
+    )
+    return session.checkout_url
+
+
+def parse_webhook(payload: bytes, headers: dict) -> dict | None:
+    """Verify the Standard Webhooks signature and return a normalized event,
+    or None for an event type this app doesn't act on.
+
+    Returned dict: {"kind": "activate"|"renew"|"cancel", "email": str,
+    "subscription_id": str, "event_id": str} - event_id is used as the
+    ledger's unique `ref` so a retried webhook delivery is a no-op.
+    """
     try:
-        event = stripe.Webhook.construct_event(payload, signature, os.environ["STRIPE_WEBHOOK_SECRET"])
-    except Exception as e:  # invalid payload or signature
+        event = _client().webhooks.unwrap(payload, headers=headers)
+    except Exception as e:  # signature invalid, expired timestamp, malformed body
         raise WebhookError("Invalid webhook") from e
-    if event["type"] != "checkout.session.completed":
+
+    event_type = getattr(event, "type", None) or (event.get("type") if isinstance(event, dict) else None)
+    data = getattr(event, "data", None) or (event.get("data") if isinstance(event, dict) else {}) or {}
+
+    def get(key):
+        return getattr(data, key, None) if not isinstance(data, dict) else data.get(key)
+
+    subscription_id = get("subscription_id") or get("id")
+    customer = get("customer") or {}
+    email = (customer.get("email") if isinstance(customer, dict) else getattr(customer, "email", None)) or ""
+    event_id = headers.get("webhook-id") or headers.get("Webhook-Id") or ""
+
+    if event_type in ACTIVATE_EVENTS:
+        kind = "activate"
+    elif event_type in RENEWAL_EVENTS:
+        kind = "renew"
+    elif event_type in CANCEL_EVENTS:
+        kind = "cancel"
+    else:
         return None
-    obj = event["data"]["object"]
-    if obj.get("payment_status") != "paid":
-        return None
-    pack = PACKS.get((obj.get("metadata") or {}).get("pack", ""))
-    user_id = (obj.get("metadata") or {}).get("user_id")
-    if not pack or not user_id:
-        return None
-    # Trust the amount Stripe charged, not just the metadata.
-    if obj.get("amount_total") != pack["price_cents"]:
-        return None
-    return {"user_id": int(user_id), "credits": pack["credits"], "ref": obj["id"]}
+
+    if not email or not subscription_id or not event_id:
+        raise WebhookError("Webhook event missing required fields")
+    return {"kind": kind, "email": email.lower(), "subscription_id": subscription_id, "event_id": event_id}
