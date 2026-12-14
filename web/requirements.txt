@@ -1,5 +1,6 @@
 flask>=3.0
 flask-limiter>=3.8
+redis>=5.0
 anthropic>=1.0
 dodopayments>=1.100
 psycopg[binary]>=3.1

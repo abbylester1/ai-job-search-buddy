@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import secrets
+from datetime import date
 from functools import wraps
 from pathlib import Path
 
@@ -53,11 +54,22 @@ _proxy_hops = int(os.environ.get("TRUSTED_PROXY_HOPS", "0"))
 if _proxy_hops > 0:
     app.wsgi_app = ProxyFix(app.wsgi_app, x_for=_proxy_hops, x_proto=1, x_host=1)
 
-# In-memory storage: per-process only. Fine for a single-worker deployment
-# (see README - run with `gunicorn -w 1`, or point storage_uri at Redis if
-# you scale to multiple workers/processes, or the limits below won't be
-# shared across them).
-limiter = Limiter(get_remote_address, app=app, storage_uri="memory://", default_limits=[])
+_ratelimit_storage = os.environ.get("RATELIMIT_STORAGE_URI", "memory://")
+if os.environ.get("VERCEL") and _ratelimit_storage == "memory://":
+    # Each serverless invocation can be a fresh process - in-memory counters
+    # aren't shared, so the signup/login rate limits (and the per-IP signup
+    # cap, which doesn't depend on this but is the same class of abuse
+    # control) would silently do nothing. Require a real shared backend
+    # (e.g. Upstash Redis) rather than deploy a rate limiter that never
+    # limits anything.
+    raise RuntimeError(
+        "Running on Vercel with no RATELIMIT_STORAGE_URI set - in-memory rate "
+        "limiting doesn't work across serverless invocations. Set it to a "
+        "shared backend, e.g. redis://... (Upstash offers a free tier)."
+    )
+# In-memory storage is otherwise fine for a single-worker, single-process
+# deployment (see README - run with `gunicorn -w 1`).
+limiter = Limiter(get_remote_address, app=app, storage_uri=_ratelimit_storage, default_limits=[])
 
 
 def db():
@@ -193,9 +205,13 @@ def signup():
         conn.execute("BEGIN IMMEDIATE")
         n = dbmod.signups_today_for_ip(conn, ip)
         grant = FREE_CREDITS if n < MAX_FREE_SIGNUPS_PER_IP_PER_DAY else 0
+        # Mark the refill as already done this month - otherwise an
+        # IP-capped signup (grant=0, renewed_at left NULL) gets topped up to
+        # FREE_CREDITS by the very next request, defeating the cap within
+        # the same day.
         cur = conn.execute(
-            "INSERT INTO users (email, pw_hash, credits, signup_ip) VALUES (?,?,?,?)",
-            (email, pw_hash, grant, ip),
+            "INSERT INTO users (email, pw_hash, credits, signup_ip, free_credits_renewed_at) VALUES (?,?,?,?,?)",
+            (email, pw_hash, grant, ip, date.today().isoformat()),
         )
         if grant:
             conn.execute("INSERT INTO ledger (user_id, delta, reason) VALUES (?,?,?)",
@@ -376,9 +392,13 @@ def webhook():
     conn.execute("BEGIN IMMEDIATE")
     try:
         if event["kind"] == "cancel":
+            # Match by the subscription id we stored at activation, not by
+            # email - email can change, and binding by email alone would
+            # let a cancel webhook for any subscription affect whichever
+            # account currently holds that address.
             conn.execute(
-                "UPDATE users SET tier='free', dodo_subscription_id=NULL WHERE email=?",
-                (event["email"],),
+                "UPDATE users SET tier='free', dodo_subscription_id=NULL WHERE dodo_subscription_id=?",
+                (event["subscription_id"],),
             )
             conn.commit()
             return jsonify({"received": True})

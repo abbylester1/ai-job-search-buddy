@@ -98,6 +98,7 @@ vercel env add ANTHROPIC_API_KEY production
 vercel env add SECRET_KEY production           # python -c "import secrets;print(secrets.token_hex(32))"
 vercel env add PUBLIC_URL production           # your vercel.app URL (or custom domain)
 vercel env add TRUSTED_PROXY_HOPS production    # value: 1
+vercel env add RATELIMIT_STORAGE_URI production # redis://... (e.g. Upstash free tier)
 vercel deploy --prod
 ```
 

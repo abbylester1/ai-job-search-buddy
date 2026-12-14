@@ -88,6 +88,7 @@ def parse_webhook(payload: bytes, headers: dict) -> dict | None:
     customer = get("customer") or {}
     email = (customer.get("email") if isinstance(customer, dict) else getattr(customer, "email", None)) or ""
     event_id = headers.get("webhook-id") or headers.get("Webhook-Id") or ""
+    product_id = get("product_id")
 
     if event_type in ACTIVATE_EVENTS:
         kind = "activate"
@@ -100,4 +101,12 @@ def parse_webhook(payload: bytes, headers: dict) -> dict | None:
 
     if not email or not subscription_id or not event_id:
         raise WebhookError("Webhook event missing required fields")
+    # Only grant/renew credits for our Pro product - a cart that also held
+    # another product (or a webhook for an unrelated product entirely)
+    # should never top someone up. Skip the check when the payload doesn't
+    # carry product_id at all (unconfirmed field) rather than block
+    # legitimate events on a guess; cancel/expire act on subscription_id
+    # alone and need no product check.
+    if kind in ("activate", "renew") and product_id and product_id != PRO_PRODUCT_ID:
+        return None
     return {"kind": kind, "email": email.lower(), "subscription_id": subscription_id, "event_id": event_id}
