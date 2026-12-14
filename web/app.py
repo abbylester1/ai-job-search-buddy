@@ -401,18 +401,17 @@ def webhook():
                 (event["subscription_id"],),
             )
             if cur.rowcount == 0:
-                # Nothing stored that subscription id - don't drop the
-                # cancellation silently (that would leave someone on Pro
-                # forever). Fall back to the Pro account with this email;
-                # log either way so a real mismatch is visible in practice.
-                print(f"[billing] cancel: no user had dodo_subscription_id={event['subscription_id']!r}, "
-                      f"falling back to email={event['email']!r}")
-                cur = conn.execute(
-                    "UPDATE users SET tier='free', dodo_subscription_id=NULL WHERE email=? AND tier='pro'",
-                    (event["email"],),
-                )
-                if cur.rowcount == 0:
-                    print(f"[billing] cancel: fallback by email also matched no Pro user ({event['email']!r})")
+                # Nothing stored that subscription id. Don't guess by email
+                # instead - that's an unverified match (the stored id could
+                # be stale for a reason that also makes the email wrong to
+                # trust) and would let one cancel webhook downgrade a
+                # different subscription than the one that was cancelled.
+                # Log loudly for manual review rather than mutate state on
+                # a guess; this event is still ack'd 200 so Dodo doesn't
+                # retry it forever.
+                print(f"[billing] ALERT: cancel for unknown dodo_subscription_id="
+                      f"{event['subscription_id']!r} (email={event['email']!r}) - no user matched, "
+                      f"needs manual review")
             conn.commit()
             return jsonify({"received": True})
 
